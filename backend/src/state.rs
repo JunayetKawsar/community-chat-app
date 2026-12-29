@@ -1,0 +1,82 @@
+use crate::db::Database;
+use dashmap::DashMap;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+/// A live chat room (two users in a 1-on-1 session).
+#[derive(Debug)]
+pub struct Room {
+    pub id: Uuid,
+    pub a: String,   // anon_id A
+    pub b: String,   // anon_id B
+    pub created_at: Instant,
+}
+
+/// Waiting entry for random match.
+#[derive(Debug, Clone)]
+pub struct MatchEntry {
+    pub anon_id: String,
+    pub community: Option<String>,
+    pub region: Option<String>,
+    pub joined_at: Instant,
+}
+
+/// Live presence for a user.
+#[derive(Debug, Clone, Default)]
+pub struct Presence {
+    pub anon_id: String,
+    pub active: bool,
+    pub ready_game: Option<String>, // "chess" | "ludo" | None
+    pub last_seen: Instant,
+}
+
+/// Outbound WebSocket message sender for an active connection.
+pub type ConnSender = mpsc::UnboundedSender<Vec<u8>>;
+
+pub struct AppState {
+    pub db: Database,
+    pub hmac_secret: Vec<u8>,
+    pub rooms: DashMap<Uuid, Arc<Mutex<Room>>>,
+    pub match_queue: Mutex<Vec<MatchEntry>>,
+    pub presence: DashMap<String, Presence>,
+    pub connections: DashMap<String, ConnSender>,
+}
+
+impl AppState {
+    pub async fn init() -> Arc<Self> {
+        let db = Database::connect().await.expect("db connect failed");
+        let hmac_secret = std::env::var("BLOCK_HMAC_SECRET")
+            .expect("BLOCK_HMAC_SECRET env var required")
+            .into_bytes();
+
+        Arc::new(AppState {
+            db,
+            hmac_secret,
+            rooms: DashMap::new(),
+            match_queue: Mutex::new(Vec::new()),
+            presence: DashMap::new(),
+            connections: DashMap::new(),
+        })
+    }
+
+    pub fn hmac_block_id(&self, anon_id: &str) -> String {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac = HmacSha256::new_from_slice(&self.hmac_secret).expect("hmac key");
+        mac.update(anon_id.as_bytes());
+        let result = mac.finalize();
+        hex::encode(result.into_bytes())
+    }
+
+    /// Send a packed MessagePack frame to an online user, if connected.
+    pub fn send_to(&self, anon_id: &str, payload: &[u8]) {
+        if let Some(tx) = self.connections.get(anon_id) {
+            let _ = tx.send(payload.to_vec());
+        }
+    }
+}
+
+pub type SharedState = Arc<AppState>;
