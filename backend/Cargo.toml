@@ -4,51 +4,40 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-name = "community_chat_backend"
+name = "chat_app"
 path = "src/lib.rs"
 
 [[bin]]
-name = "community_chat_backend"
+name = "chat_server"
 path = "src/main.rs"
 
 [dependencies]
-# Web framework
-axum = { version = "0.7", features = ["macros", "ws"] }
-tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.21"
+axum = { version = "0.7.5", features = ["macros", "ws"] }
+tokio = { version = "1.38", features = ["full"] }
 futures-util = "0.3"
 
-# Serialization (MessagePack for compact WebSocket payloads)
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rmp-serde = "1"
-rmp = "0.8"
+rmp-serde = "1.1"
 
-# Database
-tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
-deadpool-postgres = "0.15"
+tokio-postgres = { version = "0.7", features = [
+    "with-chrono-0_4",
+    "with-uuid-1",
+    "with-serde_json-1",
+] }
+deadpool-postgres = "0.14"
 
-# Security / crypto
 hmac = "0.12"
 sha2 = "0.10"
 getrandom = "0.2"
-base64 = "0.22"
 hex = "0.4"
 
-# In-memory concurrent maps
 dashmap = "5"
 
-# Memory allocator (lighter RSS on 512MB)
-mimalloc = "0.1"
-
-# Logging / tracing
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# UUID
-uuid = { version = "1", features = ["v4"] }
-
-# Time / chrono
+uuid = { version = "1", features = ["v4", "serde", "fast-rng"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 [profile.release]

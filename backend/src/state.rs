@@ -1,20 +1,18 @@
 use crate::db::Database;
+use axum::extract::ws::Message;
 use dashmap::DashMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-/// A live chat room (two users in a 1-on-1 session).
-#[derive(Debug)]
 pub struct Room {
     pub id: Uuid,
-    pub a: String,   // anon_id A
-    pub b: String,   // anon_id B
+    pub a: String,
+    pub b: String,
     pub created_at: Instant,
 }
 
-/// Waiting entry for random match.
 #[derive(Debug, Clone)]
 pub struct MatchEntry {
     pub anon_id: String,
@@ -23,17 +21,15 @@ pub struct MatchEntry {
     pub joined_at: Instant,
 }
 
-/// Live presence for a user.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Presence {
     pub anon_id: String,
     pub active: bool,
-    pub ready_game: Option<String>, // "chess" | "ludo" | None
+    pub ready_game: Option<String>,
     pub last_seen: Instant,
 }
 
-/// Outbound WebSocket message sender for an active connection.
-pub type ConnSender = mpsc::UnboundedSender<Vec<u8>>;
+pub type ConnSender = mpsc::UnboundedSender<Message>;
 
 pub struct AppState {
     pub db: Database,
@@ -46,9 +42,12 @@ pub struct AppState {
 
 impl AppState {
     pub async fn init() -> Arc<Self> {
-        let db = Database::connect().await.expect("db connect failed");
+        let db = Database::connect();
         let hmac_secret = std::env::var("BLOCK_HMAC_SECRET")
-            .expect("BLOCK_HMAC_SECRET env var required")
+            .unwrap_or_else(|_| {
+                tracing::warn!("BLOCK_HMAC_SECRET not set — using insecure dev secret");
+                "dev-insecure-secret-change-me".to_string()
+            })
             .into_bytes();
 
         Arc::new(AppState {
@@ -61,21 +60,25 @@ impl AppState {
         })
     }
 
+    /// HMAC-SHA256 of an anon_id — the only form stored in `blocks`/`reports`.
     pub fn hmac_block_id(&self, anon_id: &str) -> String {
         use hmac::{Hmac, Mac};
         use sha2::Sha256;
-        type HmacSha256 = Hmac<Sha256>;
-        let mut mac = HmacSha256::new_from_slice(&self.hmac_secret).expect("hmac key");
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.hmac_secret)
+            .expect("HMAC accepts keys of any length");
         mac.update(anon_id.as_bytes());
-        let result = mac.finalize();
-        hex::encode(result.into_bytes())
+        hex::encode(mac.finalize().into_bytes())
     }
 
-    /// Send a packed MessagePack frame to an online user, if connected.
-    pub fn send_to(&self, anon_id: &str, payload: &[u8]) {
+    /// Push a frame to a connected user, if online.
+    pub fn send_to(&self, anon_id: &str, frame: &Message) {
         if let Some(tx) = self.connections.get(anon_id) {
-            let _ = tx.send(payload.to_vec());
+            let _ = tx.send(frame.clone());
         }
+    }
+
+    pub fn is_online(&self, anon_id: &str) -> bool {
+        self.connections.contains_key(anon_id)
     }
 }
 
