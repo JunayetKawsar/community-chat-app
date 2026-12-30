@@ -3,6 +3,14 @@ name = "community_chat_backend"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "community_chat_backend"
+path = "src/lib.rs"
+
+[[bin]]
+name = "community_chat_backend"
+path = "src/main.rs"
+
 [dependencies]
 # Web framework
 axum = { version = "0.7", features = ["macros", "ws"] }
@@ -27,6 +35,9 @@ getrandom = "0.2"
 base64 = "0.22"
 hex = "0.4"
 
+# In-memory concurrent maps
+dashmap = "5"
+
 # Memory allocator (lighter RSS on 512MB)
 mimalloc = "0.1"
 
@@ -46,6 +57,3 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
-
-[global_allocator]
-static GLOBAL: mimalloc::Mimalloc = mimalloc::Mimalloc;

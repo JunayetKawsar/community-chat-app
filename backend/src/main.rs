@@ -23,7 +23,6 @@ async fn main() {
 
     let state = state::AppState::init().await;
 
-    // HTTP routes (admin / config / cards / session)
     let app = Router::new()
         .route("/health", get(handlers::health))
         .route("/api/config", get(handlers::get_config))
@@ -31,7 +30,7 @@ async fn main() {
         .route("/api/cards", get(handlers::list_cards).post(handlers::create_card))
         .route("/api/cards/:id", get(handlers::get_card).delete(handlers::delete_card))
         .route("/api/report", post(handlers::create_report))
-        .route("/ws", axum::routing::get(ws::websocket_handler))
+        .route("/ws", get(ws::websocket_handler))
         .with_state(state);
 
     let addr: SocketAddr = "0.0.0.0:8080".parse().unwrap();
