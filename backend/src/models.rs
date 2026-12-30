@@ -1,6 +1,8 @@
+#![allow(dead_code)]
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-uuid::Uuid;
+use uuid::Uuid;
 
 // ---------- Session ----------
 #[derive(Deserialize)]
@@ -23,7 +25,7 @@ pub struct CreateSessionResponse {
 #[derive(Deserialize)]
 pub struct CreateCardRequest {
     pub community: String,
-    pub template: serde_json::Value,
+    pub template: Option<serde_json::Value>,
     pub note: Option<String>,
     pub ready_game: Option<String>,
 }
@@ -32,7 +34,6 @@ pub struct CreateCardRequest {
 pub struct CardInfo {
     pub id: Uuid,
     pub anon_id: String,
-    pub code_name: String,
     pub community: String,
     pub template: serde_json::Value,
     pub note: Option<String>,

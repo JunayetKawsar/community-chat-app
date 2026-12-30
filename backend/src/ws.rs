@@ -1,43 +1,60 @@
-use crate::state::{AppState, MatchEntry, Room, SharedState};
-axum::extract::{ws::Message, State, WebSocketUpgrade};
-futures_util::{SinkExt, StreamExt};
-serde::{Deserialize, Serialize};
-std::sync::Arc;
-tokio::sync::Mutex;
-tokio::time::Instant;
-tracing::{error, info};
-uuid::Uuid;
+use crate::state::{MatchEntry, Room, SharedState};
+use axum::extract::{ws::Message, State, WebSocketUpgrade};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex};
+use tokio::time::Instant;
+use tracing::{error, info};
+use uuid::Uuid;
 
-// ---------- WebSocket message types (MessagePack) ----------
+// ---------- Protocol ----------
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", content = "p")]
 pub enum WsIn {
+    #[serde(rename = "hello")]
     Hello {
         anon_id: Option<String>,
         code_name: Option<String>,
         theme: Option<String>,
         lang: Option<String>,
     },
-    Presence { active: bool, ready_game: Option<String> },
-    MatchJoin { community: Option<String>, region: Option<String> },
+    #[serde(rename = "presence")]
+    Presence {
+        active: bool,
+        ready_game: Option<String>,
+    },
+    #[serde(rename = "matchJoin")]
+    MatchJoin {
+        community: Option<String>,
+        region: Option<String>,
+    },
+    #[serde(rename = "matchCancel")]
     MatchCancel,
-    IntroRequest { card_id: Uuid, starter: Option<String> },
-    IntroRespond { req_id: Uuid, accept: bool },
+    #[serde(rename = "msgSend")]
     MsgSend {
         room_id: Uuid,
         client_msg_id: String,
         text: String,
         reply_to: Option<Uuid>,
     },
-    ReactionAdd { room_id: Uuid, msg_id: Uuid, emoji: String },
+    #[serde(rename = "reactionAdd")]
+    ReactionAdd {
+        room_id: Uuid,
+        msg_id: Uuid,
+        emoji: String,
+    },
+    #[serde(rename = "roomNext")]
     RoomNext { room_id: Uuid },
+    #[serde(rename = "roomLeave")]
     RoomLeave { room_id: Uuid },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "t", content = "p")]
 pub enum WsOut {
+    #[serde(rename = "helloOk")]
     HelloOk {
         anon_id: String,
         code_name: String,
@@ -47,7 +64,13 @@ pub enum WsOut {
         theme: String,
         lang: String,
     },
-    Presence { anon_id: String, active: bool, ready_game: Option<String> },
+    #[serde(rename = "presence")]
+    Presence {
+        anon_id: String,
+        active: bool,
+        ready_game: Option<String>,
+    },
+    #[serde(rename = "matchFound")]
     MatchFound {
         room_id: Uuid,
         partner_code_name: String,
@@ -55,13 +78,9 @@ pub enum WsOut {
         partner_badge: String,
         shared_tags: Vec<String>,
     },
+    #[serde(rename = "matchSearching")]
     MatchSearching { elapsed_seconds: u64 },
-    IntroIncoming {
-        req_id: Uuid,
-        from_code_name: String,
-        starter: Option<String>,
-        expires_in_seconds: u64,
-    },
+    #[serde(rename = "msg")]
     Msg {
         id: Uuid,
         from: String,
@@ -70,19 +89,23 @@ pub enum WsOut {
         expires_at: i64,
         reply_to: Option<Uuid>,
     },
+    #[serde(rename = "msgExpired")]
     MsgExpired { msg_id: Uuid },
+    #[serde(rename = "roomEnded")]
     RoomEnded { room_id: Uuid, reason: String },
+    #[serde(rename = "partnerStatus")]
     PartnerStatus { room_id: Uuid, online: bool },
+    #[serde(rename = "error")]
     Error { code: String, message: String },
 }
 
 impl WsOut {
-    pub fn pack(&self) -> Vec<u8> {
-        rmp::to_vec_named(self).unwrap_or_default()
+    pub fn json(&self) -> Message {
+        Message::Text(serde_json::to_string(self).unwrap_or_else(|_| "{}".into()))
     }
 }
 
-// ---------- WebSocket handler ----------
+// ---------- Handler ----------
 
 pub async fn websocket_handler(
     ws: WebSocketUpgrade,
@@ -91,22 +114,22 @@ pub async fn websocket_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
-async fn handle_socket(mut socket: axum::extract::ws::WebSocket, state: SharedState) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+async fn handle_socket(socket: axum::extract::ws::WebSocket, state: SharedState) {
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
 
-    let mut anon_id: Option<String> = None;
-    let mut room_id: Option<Uuid> = None;
-
-    // sender task: drains rx and writes to socket
-    let mut sender = tokio::spawn(async move {
-        while let Some(payload) = rx.recv().await {
-            if socket.send(Message::Binary(payload)).await.is_err() {
+    let mut send_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if sink.send(msg).await.is_err() {
                 break;
             }
         }
     });
 
-    while let Some(msg) = socket.next().await {
+    let mut anon_id: Option<String> = None;
+    let mut room_id: Option<Uuid> = None;
+
+    while let Some(msg) = stream.next().await {
         let msg = match msg {
             Ok(m) => m,
             Err(e) => {
@@ -115,47 +138,42 @@ async fn handle_socket(mut socket: axum::extract::ws::WebSocket, state: SharedSt
             }
         };
 
-        match msg {
-            Message::Binary(b) => {
-                if let Ok(parsed) = rmp::from_slice::<WsIn>(&b) {
-                    if let Err(code) = handle_ws_in(
-                        &state,
-                        &tx,
-                        parsed,
-                        &mut anon_id,
-                        &mut room_id,
-                    )
-                    .await
-                    {
-                        let _ = tx.send(
-                            WsOut::Error {
-                                code: code.to_string(),
-                                message: "error".into(),
-                            }
-                            .pack(),
-                        );
-                    }
-                }
-            }
+        let parsed: Option<WsIn> = match msg {
+            Message::Text(t) => serde_json::from_str(&t).ok(),
+            Message::Binary(b) => serde_json::from_slice(&b)
+                .ok()
+                .or_else(|| rmp_serde::from_slice(&b).ok()),
             Message::Close(_) => break,
-            _ => {}
+            _ => None,
+        };
+
+        let Some(parsed) = parsed else { continue };
+
+        if let Err(code) = handle_ws_in(&state, &tx, parsed, &mut anon_id, &mut room_id).await {
+            let _ = tx.send(
+                WsOut::Error {
+                    code: code.to_string(),
+                    message: "error".into(),
+                }
+                .json(),
+            );
         }
     }
 
-    sender.abort();
+    send_task.abort();
 
-    // cleanup on disconnect
     if let Some(id) = anon_id.take() {
         state.connections.remove(&id);
+        state.presence.remove(&id);
         if let Some(rid) = room_id.take() {
-            leave_room(&state, rid, id).await;
+            close_room(&state, rid, id).await;
         }
     }
 }
 
 async fn handle_ws_in(
     state: &SharedState,
-    tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tx: &mpsc::UnboundedSender<Message>,
     msg: WsIn,
     anon_id: &mut Option<String>,
     room_id: &mut Option<Uuid>,
@@ -166,11 +184,9 @@ async fn handle_ws_in(
             code_name,
             ..
         } => {
-            let id = aid.unwrap_or_else(|| crate::auth::gen_anon_id());
+            let id = aid.unwrap_or_else(crate::auth::gen_anon_id);
             *anon_id = Some(id.clone());
             state.connections.insert(id.clone(), tx.clone());
-
-            // upsert presence
             state.presence.insert(
                 id.clone(),
                 crate::state::Presence {
@@ -183,17 +199,18 @@ async fn handle_ws_in(
 
             let _ = tx.send(
                 WsOut::HelloOk {
-                    anon_id: id.clone(),
+                    anon_id: id,
                     code_name: code_name.unwrap_or_else(|| "Guest".into()),
-                    avatar_seed: "".into(),
+                    avatar_seed: String::new(),
                     color_badge: "coral".into(),
                     tags: vec![],
                     theme: "dark".into(),
                     lang: "bn".into(),
                 }
-                .pack(),
+                .json(),
             );
         }
+
         WsIn::Presence { active, ready_game } => {
             if let Some(id) = anon_id.as_ref() {
                 if let Some(mut p) = state.presence.get_mut(id) {
@@ -203,239 +220,195 @@ async fn handle_ws_in(
                 }
             }
         }
-        WsIn::MatchJoin {
-            community,
-            region,
-        } => {
+
+        WsIn::MatchJoin { community, region } => {
             let id = anon_id.clone().ok_or(WsError::NoSession)?;
-            let mut queue = state.match_queue.lock().await;
-            queue.retain(|e| e.anon_id != id);
-            queue.push(MatchEntry {
-                anon_id: id.clone(),
-                community,
-                region,
-                joined_at: Instant::now(),
-            });
-            drop(queue);
 
-            // try to match immediately
-            attempt_match(&state, tx).await;
+            let _ = tx.send(WsOut::MatchSearching { elapsed_seconds: 0 }.json());
 
-            let _ = tx.send(
-                WsOut::MatchSearching {
-                    elapsed_seconds: 0,
-                }
-                .pack(),
-            );
+            {
+                let mut queue = state.match_queue.lock().await;
+                queue.retain(|e| e.anon_id != id);
+                queue.push(MatchEntry {
+                    anon_id: id.clone(),
+                    community,
+                    region,
+                    joined_at: Instant::now(),
+                });
+            }
+
+            try_match(state).await;
         }
+
         WsIn::MatchCancel => {
             let id = anon_id.clone().ok_or(WsError::NoSession)?;
             let mut queue = state.match_queue.lock().await;
             queue.retain(|e| e.anon_id != id);
         }
+
         WsIn::MsgSend {
             room_id: rid,
             text,
             reply_to,
             ..
         } => {
-            if text.is_empty() || text.len() > 500 {
+            if !crate::validate_message_text(&text) {
                 return Err(WsError::InvalidMsg);
             }
             let from = anon_id.clone().ok_or(WsError::NoSession)?;
-            let room = state.rooms.get(&rid).ok_or(WsError::RoomGone)?;
-            let room_lock = room.lock().await;
-            if room_lock.a != from && room_lock.b != from {
-                return Err(WsError::RoomGone);
-            }
-            let partner = if room_lock.a == from {
-                room_lock.b.clone()
-            } else {
-                room_lock.a.clone()
-            };
-            drop(room_lock);
 
-            // offline block: partner must have an active connection
-            if !state.connections.contains_key(&partner) {
+            let partner = {
+                let room = state.rooms.get(&rid).ok_or(WsError::RoomGone)?;
+                let lock = room.lock().await;
+                if lock.a != from && lock.b != from {
+                    return Err(WsError::RoomGone);
+                }
+                if lock.a == from {
+                    lock.b.clone()
+                } else {
+                    lock.a.clone()
+                }
+            };
+
+            // Offline block: the partner must have a live connection.
+            if !state.is_online(&partner) {
                 let _ = tx.send(
                     WsOut::Error {
                         code: "RECIPIENT_OFFLINE".into(),
-                        message: "অনলাইনে নেই".into(),
+                        message: "তিনি এখন অফলাইনে আছেন; অনলাইনে এলে মেসেজ দিন।".into(),
                     }
-                    .pack(),
+                    .json(),
                 );
                 return Ok(());
             }
 
             let now = chrono::Utc::now().timestamp();
-            let expires_at = now + 1800; // 30 minutes
-            let msg_id = Uuid::new_v4();
-
             let out = WsOut::Msg {
-                id: msg_id,
+                id: Uuid::new_v4(),
                 from: from.clone(),
                 text,
                 sent_at: now,
-                expires_at,
+                expires_at: now + crate::message_expiry_seconds(),
                 reply_to,
             };
 
-            // send to sender + partner
-            state.send_to(&from, &out.pack());
-            state.send_to(&partner, &out.pack());
+            // Relay only — nothing is stored server-side.
+            let frame = out.json();
+            state.send_to(&from, &frame);
+            state.send_to(&partner, &frame);
         }
+
         WsIn::ReactionAdd {
-            room_id: rid,
-            msg_id,
-            emoji,
+            room_id: rid, emoji, ..
         } => {
             let from = anon_id.clone().ok_or(WsError::NoSession)?;
             if let Some(room) = state.rooms.get(&rid) {
-                let lock = room.lock().await;
-                if lock.a == from || lock.b == from {
-                    let partner = if lock.a == from { lock.b.clone() } else { lock.a.clone() };
-                    drop(lock);
-                    let _ = tx.send(
-                        WsOut::Error {
-                            code: "reaction".into(),
-                            message: format!("{} added by {}", emoji, from),
-                        }
-                        .pack(),
-                    );
-                    state.send_to(&partner, &WsOut::Error { code: "reaction".into(), message: format!("{} added by {}", emoji, from) }.pack());
-                } else {
-                    drop(lock);
+                let partner = {
+                    let lock = room.lock().await;
+                    if lock.a != from && lock.b != from {
+                        return Err(WsError::RoomGone);
+                    }
+                    if lock.a == from {
+                        lock.b.clone()
+                    } else {
+                        lock.a.clone()
+                    }
+                };
+                let frame = WsOut::Error {
+                    code: "reaction".into(),
+                    message: format!("{} {}", emoji, from),
                 }
+                .json();
+                state.send_to(&partner, &frame);
             }
         }
-        WsIn::RoomNext { room_id: rid } => {
+
+        WsIn::RoomNext { room_id: rid } | WsIn::RoomLeave { room_id: rid } => {
             let id = anon_id.clone().ok_or(WsError::NoSession)?;
-            leave_room(state, rid, id.clone()).await;
+            close_room(state, rid, id).await;
             *room_id = None;
-            // notify partner
-            state.send_to(&id, &WsOut::RoomEnded { room_id: rid, reason: "next".into() }.pack());
-        }
-        WsIn::RoomLeave { room_id: rid } => {
-            let id = anon_id.clone().ok_or(WsError::NoSession)?;
-            leave_room(state, rid, id.clone()).await;
-            *room_id = None;
-        }
-        WsIn::IntroRequest { .. } | WsIn::IntroRespond { .. } => {
-            let _ = tx.send(
-                WsOut::Error {
-                    code: "not_implemented".into(),
-                    message: "intro via HTTP".into(),
-                }
-                .pack(),
-            );
         }
     }
     Ok(())
 }
 
-async fn broadcast_room(state: &SharedState, room_id: Uuid, msg: &WsOut) {
-    let room = match state.rooms.get(&room_id) {
-        Some(r) => r.clone(),
-        None => return,
-    };
-    let lock = room.lock().await;
-    let ids = vec![lock.a.clone(), lock.b.clone()];
-    drop(lock);
-
-    let packed = msg.pack();
-    for id in ids {
-        // In MVP, we don't track per-user socket tx; this is a placeholder.
-        // Real implementation would store tokio::sync::mpsc::Sender per connection.
-        let _ = (id, packed);
-    }
-}
-
-async fn leave_room(state: &SharedState, room_id: Uuid, anon_id: String) {
-    if let Some(r) = state.rooms.get(&room_id) {
-        let lock = r.lock().await;
-        if lock.a == anon_id || lock.b == anon_id {
-            let partner = if lock.a == anon_id { lock.b.clone() } else { lock.a.clone() };
-            drop(lock);
-            state.rooms.remove(&room_id);
-            info!("room {} purged", room_id);
-            // tell partner room ended
-            state.send_to(
-                &partner,
-                &WsOut::RoomEnded {
-                    room_id,
-                    reason: "partner_left".into(),
-                }
-                .pack(),
-            );
+/// Pop two waiting users and open a room for them.
+async fn try_match(state: &SharedState) {
+    let pair = {
+        let mut queue = state.match_queue.lock().await;
+        if queue.len() < 2 {
+            return;
         }
-    }
-}
+        let a = queue.remove(0);
+        let b = queue.remove(0);
+        Some((a, b))
+    };
 
-/// Try to pop two users from the match queue and create a room.
-async fn attempt_match(state: &SharedState, _tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
-    let mut queue = state.match_queue.lock().await;
-    if queue.len() < 2 {
+    let Some((a, b)) = pair else { return };
+    if a.anon_id == b.anon_id {
         return;
     }
 
-    // Simple: take first two (MVP; community filtering can be added later)
-    let a = queue.remove(0);
-    let b = queue.remove(0);
-    drop(queue);
-
     let room_id = Uuid::new_v4();
-    let room = Arc::new(Mutex::new(Room {
-        id: room_id,
-        a: a.anon_id.clone(),
-        b: b.anon_id.clone(),
-        created_at: Instant::now(),
-    }));
-    state.rooms.insert(room_id, room);
+    state.rooms.insert(
+        room_id,
+        Arc::new(Mutex::new(Room {
+            id: room_id,
+            a: a.anon_id.clone(),
+            b: b.anon_id.clone(),
+            created_at: Instant::now(),
+        })),
+    );
+    info!("room {} opened", room_id);
 
-    // fetch partner profiles from DB (simplified: use anon_id as code_name for MVP)
-    let _ = state.send_to(
+    state.send_to(
         &a.anon_id,
         &WsOut::MatchFound {
             room_id,
             partner_code_name: b.anon_id.clone(),
-            partner_avatar: "".into(),
+            partner_avatar: String::new(),
             partner_badge: "coral".into(),
             shared_tags: vec![],
         }
-        .pack(),
+        .json(),
     );
-    let _ = state.send_to(
+    state.send_to(
         &b.anon_id,
         &WsOut::MatchFound {
             room_id,
             partner_code_name: a.anon_id.clone(),
-            partner_avatar: "".into(),
+            partner_avatar: String::new(),
             partner_badge: "coral".into(),
             shared_tags: vec![],
         }
-        .pack(),
+        .json(),
     );
 }
 
-async fn leave_room(state: &SharedState, room_id: Uuid, anon_id: String) {
-    if let Some(r) = state.rooms.get(&room_id) {
-        let lock = r.lock().await;
-        if lock.a == anon_id || lock.b == anon_id {
-            let partner = if lock.a == anon_id { lock.b.clone() } else { lock.a.clone() };
-            drop(lock);
-            state.rooms.remove(&room_id);
-            info!("room {} purged", room_id);
-            // tell partner room ended
-            state.send_to(
-                &partner,
-                &WsOut::RoomEnded {
-                    room_id,
-                    reason: "partner_left".into(),
-                }
-                .pack(),
-            );
+/// End a room for both sides and purge everything about it.
+async fn close_room(state: &SharedState, room_id: Uuid, anon_id: String) {
+    let partner = {
+        let Some(room) = state.rooms.get(&room_id) else { return };
+        let lock = room.lock().await;
+        if lock.a != anon_id && lock.b != anon_id {
+            return;
         }
+        if lock.a == anon_id {
+            lock.b.clone()
+        } else {
+            lock.a.clone()
+        }
+    };
+
+    state.rooms.remove(&room_id);
+    info!("room {} purged", room_id);
+
+    let frame = WsOut::RoomEnded {
+        room_id,
+        reason: "partner_left".into(),
     }
+    .json();
+    state.send_to(&partner, &frame);
 }
 
 #[derive(Debug)]
