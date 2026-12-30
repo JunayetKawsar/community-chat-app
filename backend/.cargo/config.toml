@@ -1,0 +1,5 @@
+# Make Cargo prefer dependency versions that work with the installed compiler.
+# Pairs with `rust-version = "1.85"` in Cargo.toml so Cargo picks compatible
+# crate versions instead of the newest ones (which may need rustc 1.88+).
+[resolver]
+incompatible-rust-versions = "fallback"
