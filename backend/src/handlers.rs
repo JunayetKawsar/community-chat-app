@@ -5,7 +5,7 @@ use axum::{
     body::Bytes,
     extract::{Path, State},
     http::{header::COOKIE, header::SET_COOKIE, HeaderMap, HeaderValue, StatusCode},
-    response::{IntoResponse, Json, Response},
+    response::{IntoResponse, Json},
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -80,7 +80,8 @@ pub async fn create_session(
                     theme: r.get(4),
                     lang: r.get(5),
                 };
-                return Ok(Json(json!({ "ok": true, "user": user })));
+                let mut response = Json(json!({ "ok": true, "user": user })).into_response();
+                return Ok(response);
             }
         }
     }
