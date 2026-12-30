@@ -101,7 +101,7 @@ pub enum WsOut {
 
 impl WsOut {
     pub fn json(&self) -> Message {
-        Message::Text(serde_json::to_string(self).unwrap_or_else(|_| "{}".into()))
+        Message::Text(serde_json::to_string(self).unwrap_or_else(|_| "{}".into()).into())
     }
 }
 
@@ -140,9 +140,7 @@ async fn handle_socket(socket: axum::extract::ws::WebSocket, state: SharedState)
 
         let parsed: Option<WsIn> = match msg {
             Message::Text(t) => serde_json::from_str(&t).ok(),
-            Message::Binary(b) => serde_json::from_slice(&b)
-                .ok()
-                .or_else(|| rmp_serde::from_slice(&b).ok()),
+            Message::Binary(b) => serde_json::from_slice(&b).ok(),
             Message::Close(_) => break,
             _ => None,
         };
@@ -270,7 +268,7 @@ async fn handle_ws_in(
                 }
             };
 
-            // Offline block: the partner must have a live connection.
+            // Offline block
             if !state.is_online(&partner) {
                 let _ = tx.send(
                     WsOut::Error {
@@ -292,7 +290,6 @@ async fn handle_ws_in(
                 reply_to,
             };
 
-            // Relay only — nothing is stored server-side.
             let frame = out.json();
             state.send_to(&from, &frame);
             state.send_to(&partner, &frame);
@@ -332,7 +329,6 @@ async fn handle_ws_in(
     Ok(())
 }
 
-/// Pop two waiting users and open a room for them.
 async fn try_match(state: &SharedState) {
     let pair = {
         let mut queue = state.match_queue.lock().await;
@@ -385,7 +381,6 @@ async fn try_match(state: &SharedState) {
     );
 }
 
-/// End a room for both sides and purge everything about it.
 async fn close_room(state: &SharedState, room_id: Uuid, anon_id: String) {
     let partner = {
         let Some(room) = state.rooms.get(&room_id) else { return };

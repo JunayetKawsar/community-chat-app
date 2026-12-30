@@ -85,7 +85,7 @@ pub async fn create_session(
         }
     }
 
-    // New session. Body is optional: `{}` or `{ "code_name": "..." }`.
+    // New session. Body is optional.
     let requested = serde_json::from_slice::<CreateSessionRequest>(&body)
         .ok()
         .and_then(|b| b.code_name)
