@@ -4,8 +4,8 @@ use crate::state::SharedState;
 use axum::{
     body::Bytes,
     extract::{Path, State},
-    http::{header::COOKIE, header::SET_COOKIE, HeaderMap, StatusCode},
-    response::{IntoResponse, Json},
+    http::{header::COOKIE, header::SET_COOKIE, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Json, Response},
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -125,10 +125,13 @@ pub async fn create_session(
         lang: "bn".into(),
     };
 
-    Ok((
-        [(SET_COOKIE, session_cookie(&anon_id))],
-        Json(json!({ "ok": true, "user": user })),
-    ))
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        SET_COOKIE,
+        session_cookie(&anon_id).parse::<HeaderValue>().unwrap(),
+    );
+
+    Ok((headers, Json(json!({ "ok": true, "user": user }))))
 }
 
 pub async fn list_cards(State(state): State<SharedState>) -> Result<impl IntoResponse, StatusCode> {
