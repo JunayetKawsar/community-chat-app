@@ -125,13 +125,12 @@ pub async fn create_session(
         lang: "bn".into(),
     };
 
-    let mut headers = HeaderMap::new();
-    headers.insert(
+    let mut response = Json(json!({ "ok": true, "user": user })).into_response();
+    response.headers_mut().insert(
         SET_COOKIE,
         session_cookie(&anon_id).parse::<HeaderValue>().unwrap(),
     );
-
-    Ok((headers, Json(json!({ "ok": true, "user": user }))))
+    Ok(response)
 }
 
 pub async fn list_cards(State(state): State<SharedState>) -> Result<impl IntoResponse, StatusCode> {
